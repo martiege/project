@@ -3,7 +3,7 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
@@ -27,22 +27,57 @@
               && !(pkgs.lib.hasPrefix "result-" name);
           };
           cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          nativeCheckInputs = [ pkgs.git pkgs.bash ];
+          postInstall = ''
+            wrapProgram "$out/bin/project" \
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.git pkgs.openssh pkgs.tmux pkgs.yq ]}
+            install -Dm644 LICENSE "$out/share/licenses/project/LICENSE"
+          '';
 
           meta = {
             description = "Manage multi-repository project workspaces";
             mainProgram = "project";
+            license = pkgs.lib.licenses.mit;
             platforms = nixpkgs.lib.platforms.linux;
           };
         };
     in
     {
+      homeManagerModules.default = import ./nix/home-manager.nix { inherit self; };
+
       packages = forAllSystems (system: {
         default = packageFor system;
       });
 
-      checks = forAllSystems (system: {
-        default = packageFor system;
-      });
+      checks = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          package = packageFor system;
+        in
+        {
+          default = package;
+          home-manager = import ./nix/test-home-manager.nix {
+            inherit pkgs;
+            module = self.homeManagerModules.default;
+          };
+          fmt = pkgs.runCommand "project-rustfmt" {
+            nativeBuildInputs = [ pkgs.cargo pkgs.rustfmt ];
+          } ''
+            export HOME="$TMPDIR"
+            cd ${package.src}
+            cargo fmt --all -- --check
+            touch "$out"
+          '';
+          clippy = package.overrideAttrs (old: {
+            nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.clippy ];
+            checkPhase = ''
+              runHook preCheck
+              cargo clippy --offline --locked --all-targets -- -D warnings
+              runHook postCheck
+            '';
+          });
+        });
 
       devShells = forAllSystems (system:
         let
@@ -57,6 +92,8 @@
               git
               rustc
               rustfmt
+              tmux
+              yq
             ];
           };
         });
